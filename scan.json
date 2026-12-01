@@ -1,0 +1,5 @@
+{"timestamp_unix":1796160236,"ip":"127.0.0.1","port":22,"state":"closed","protocol_hint":null,"banner":null}
+{"timestamp_unix":1796160236,"ip":"127.0.0.1","port":80,"state":"closed","protocol_hint":null,"banner":null}
+{"timestamp_unix":1796160236,"ip":"127.0.0.1","port":443,"state":"closed","protocol_hint":null,"banner":null}
+{"timestamp_unix":1796160236,"ip":"127.0.0.1","port":6379,"state":"closed","protocol_hint":null,"banner":null}
+{"timestamp_unix":1796160236,"ip":"127.0.0.1","port":8080,"state":"open","protocol_hint":"http","banner":null}
