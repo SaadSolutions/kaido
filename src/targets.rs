@@ -10,6 +10,13 @@ pub const COMMON_PORTS: &[u16] = &[
     9000, 9042, 9090, 9200, 9300, 9443, 10250, 11211, 15672, 27017,
 ];
 
+/// UDP ports that have a protocol-specific probe in `udp.rs`.
+/// Selected with `--udp-ports common`.
+pub const COMMON_UDP_PORTS: &[u16] = &[
+    7, 17, 19, 53, 69, 111, 123, 137, 161, 389, 623, 1194, 1434, 1900, 2049, 3478, 3702, 5060,
+    5351, 5353, 5683, 10001, 11211,
+];
+
 /// An IPv4 or IPv6 network in CIDR notation. A bare IP is a /32 or /128.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cidr {
@@ -54,6 +61,11 @@ impl Cidr {
         } else {
             1u128 << bits
         }
+    }
+
+    /// A single address (/32 or /128) rather than a range.
+    pub fn is_single(&self) -> bool {
+        self.host_bits() == 0
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -148,7 +160,12 @@ pub fn expand_hosts(
     Ok(hosts)
 }
 
-pub fn parse_ports(spec: &str) -> Result<Vec<u16>, String> {
+/// Parse a port spec: numbers, ranges (`8000-8100`), `all` (1-65535),
+/// `common` (`common_list`), or `none` (no ports).
+pub fn parse_ports(spec: &str, common_list: &[u16]) -> Result<Vec<u16>, String> {
+    if spec.trim().eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
     let mut ports = Vec::new();
     for part in spec.split(',') {
         let part = part.trim();
@@ -156,7 +173,11 @@ pub fn parse_ports(spec: &str) -> Result<Vec<u16>, String> {
             continue;
         }
         if part.eq_ignore_ascii_case("common") {
-            ports.extend_from_slice(COMMON_PORTS);
+            ports.extend_from_slice(common_list);
+            continue;
+        }
+        if part.eq_ignore_ascii_case("all") {
+            ports.extend(1..=u16::MAX);
             continue;
         }
         if let Some((start_s, end_s)) = part.split_once('-') {
@@ -190,14 +211,45 @@ pub fn parse_ports(spec: &str) -> Result<Vec<u16>, String> {
     Ok(ports)
 }
 
-pub fn build_targets(ips: &[IpAddr], ports: &[u16]) -> Vec<SocketAddr> {
-    let mut targets = Vec::with_capacity(ips.len().saturating_mul(ports.len()));
-    for &ip in ips {
-        for &port in ports {
-            targets.push(SocketAddr::new(ip, port));
+/// Addresses that were listed individually (not as part of a range).
+pub fn single_hosts(include: &[Cidr]) -> Vec<IpAddr> {
+    include.iter().filter(|c| c.is_single()).map(|c| c.addr).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
+/// The full (host x protocol x port) work space, addressed by index so it
+/// never has to be materialised: all 65535 TCP + UDP ports on a /24 is 33M
+/// probes, far too many to hold in memory.
+pub struct TargetSpace {
+    pub hosts: Vec<IpAddr>,
+    pub tcp_ports: Vec<u16>,
+    pub udp_ports: Vec<u16>,
+}
+
+impl TargetSpace {
+    pub fn per_host(&self) -> u64 {
+        (self.tcp_ports.len() + self.udp_ports.len()) as u64
+    }
+
+    pub fn len(&self) -> u64 {
+        self.hosts.len() as u64 * self.per_host()
+    }
+
+    pub fn get(&self, idx: u64) -> (Proto, SocketAddr) {
+        let per = self.per_host();
+        let ip = self.hosts[(idx / per) as usize];
+        let p = (idx % per) as usize;
+        if p < self.tcp_ports.len() {
+            (Proto::Tcp, SocketAddr::new(ip, self.tcp_ports[p]))
+        } else {
+            (Proto::Udp, SocketAddr::new(ip, self.udp_ports[p - self.tcp_ports.len()]))
         }
     }
-    targets
 }
 
 /// SplitMix64: small, dependency-free PRNG used only for ordering targets.
@@ -213,14 +265,71 @@ impl SplitMix64 {
     }
 }
 
-/// Fisher-Yates shuffle so probes are spread across hosts and ports instead
-/// of hammering one host sequentially (the way internet-wide crawlers order
-/// their work).
-pub fn shuffle<T>(items: &mut [T], seed: u64) {
-    let mut rng = SplitMix64(seed);
-    for i in (1..items.len()).rev() {
-        let j = (rng.next() % (i as u64 + 1)) as usize;
-        items.swap(i, j);
+/// A keyed pseudorandom permutation of `0..n` computed on the fly (a Feistel
+/// network over the next even power of two, plus cycle-walking). Gives the
+/// random host/port spread internet-wide crawlers use, in O(1) memory: every
+/// index is visited exactly once.
+pub struct Permutation {
+    n: u64,
+    half_bits: u32,
+    half_mask: u64,
+    keys: [u64; 4],
+    identity: bool,
+}
+
+impl Permutation {
+    pub fn new(n: u64, seed: u64) -> Permutation {
+        let mut bits = 64 - n.saturating_sub(1).leading_zeros();
+        bits = bits.max(2);
+        if bits % 2 == 1 {
+            bits += 1;
+        }
+        let half_bits = bits / 2;
+        let mut rng = SplitMix64(seed);
+        Permutation {
+            n,
+            half_bits,
+            half_mask: (1u64 << half_bits) - 1,
+            keys: [rng.next(), rng.next(), rng.next(), rng.next()],
+            identity: false,
+        }
+    }
+
+    pub fn identity(n: u64) -> Permutation {
+        Permutation { n, half_bits: 0, half_mask: 0, keys: [0; 4], identity: true }
+    }
+
+    fn round(&self, r: u64, key: u64) -> u64 {
+        let mut z = r ^ key;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) & self.half_mask
+    }
+
+    fn feistel(&self, x: u64) -> u64 {
+        let mut l = x >> self.half_bits;
+        let mut r = x & self.half_mask;
+        for &k in &self.keys {
+            let next = l ^ self.round(r, k);
+            l = r;
+            r = next;
+        }
+        (l << self.half_bits) | r
+    }
+
+    /// The `i`-th element of the permutation (`i < n`).
+    pub fn get(&self, i: u64) -> u64 {
+        debug_assert!(i < self.n);
+        if self.identity {
+            return i;
+        }
+        let mut x = i;
+        loop {
+            x = self.feistel(x);
+            if x < self.n {
+                return x;
+            }
+        }
     }
 }
 
@@ -251,22 +360,48 @@ mod tests {
     }
 
     #[test]
-    fn ports_common_keyword() {
-        let p = parse_ports("common,22,60000-60001").unwrap();
+    fn ports_keywords() {
+        let p = parse_ports("common,22,60000-60001", COMMON_PORTS).unwrap();
         assert!(p.contains(&27017) && p.contains(&60001));
         assert_eq!(p.iter().filter(|&&x| x == 22).count(), 1);
+        let all = parse_ports("all,80", COMMON_PORTS).unwrap();
+        assert_eq!(all.len(), 65535);
+        assert_eq!((all[0], all[65534]), (1, 65535));
+        assert!(parse_ports("none", COMMON_UDP_PORTS).unwrap().is_empty());
+        assert!(parse_ports("", COMMON_PORTS).is_err());
+        assert!(parse_ports("0", COMMON_PORTS).is_err());
     }
 
     #[test]
-    fn shuffle_is_deterministic_permutation() {
-        let mut a: Vec<u32> = (0..100).collect();
-        let mut b = a.clone();
-        shuffle(&mut a, 7);
-        shuffle(&mut b, 7);
-        assert_eq!(a, b);
-        let mut sorted = a.clone();
-        sorted.sort();
-        assert_eq!(sorted, (0..100).collect::<Vec<_>>());
-        assert_ne!(a, sorted);
+    fn permutation_is_bijection() {
+        for n in [1u64, 2, 3, 5, 17, 100, 1000, 4097, 65_535 * 3] {
+            let p = Permutation::new(n, 42);
+            let mut seen = vec![false; n as usize];
+            for i in 0..n {
+                let v = p.get(i) as usize;
+                assert!(!seen[v], "duplicate at n={n}");
+                seen[v] = true;
+            }
+            assert!(seen.iter().all(|&s| s));
+        }
+        let p = Permutation::new(1000, 1);
+        let moved = (0..1000).filter(|&i| p.get(i) != i).count();
+        assert!(moved > 900);
+        assert_eq!(Permutation::identity(5).get(3), 3);
+    }
+
+    #[test]
+    fn target_space_indexing() {
+        let ts = TargetSpace {
+            hosts: vec!["10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap()],
+            tcp_ports: vec![22, 80],
+            udp_ports: vec![53],
+        };
+        assert_eq!(ts.len(), 6);
+        assert_eq!(ts.get(0), (Proto::Tcp, "10.0.0.1:22".parse().unwrap()));
+        assert_eq!(ts.get(2), (Proto::Udp, "10.0.0.1:53".parse().unwrap()));
+        assert_eq!(ts.get(4), (Proto::Tcp, "10.0.0.2:80".parse().unwrap()));
+        assert!(single_hosts(&parse_cidrs("10.0.0.0/30,10.0.0.9").unwrap())
+            .contains(&"10.0.0.9".parse().unwrap()));
     }
 }

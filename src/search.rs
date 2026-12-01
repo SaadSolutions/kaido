@@ -177,7 +177,13 @@ impl Facet {
 
     pub fn top(&self, n: usize) -> Vec<(&str, usize)> {
         let mut v: Vec<(&str, usize)> = self.counts.iter().map(|(k, c)| (k.as_str(), *c)).collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        // Most common first; ties in numeric order when both values are numbers.
+        v.sort_by(|a, b| {
+            b.1.cmp(&a.1).then_with(|| match (a.0.parse::<f64>(), b.0.parse::<f64>()) {
+                (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+                _ => a.0.cmp(b.0),
+            })
+        });
         v.truncate(n);
         v
     }

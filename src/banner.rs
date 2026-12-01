@@ -11,6 +11,24 @@ pub enum PortState {
     Open,
     Closed,
     Filtered,
+    /// UDP only: no reply and no ICMP error, so open and filtered look the same.
+    OpenFiltered,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
+
+impl Transport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Transport::Tcp => "tcp",
+            Transport::Udp => "udp",
+        }
+    }
 }
 
 /// One observation of one service, modelled on the banner documents an
@@ -32,6 +50,12 @@ pub struct Banner {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
+    /// Names learned from the service itself (NetBIOS, mDNS, TLS certs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostnames: Vec<String>,
+    /// Hardware address, when the host is on the local network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
     /// Raw service response (control characters other than CR/LF/TAB removed).
     pub data: String,
     /// MurmurHash3 (x86, 32-bit, seed 0) of `data`, as a signed integer.
@@ -87,19 +111,21 @@ pub struct CertInfo {
 }
 
 impl Banner {
-    pub fn new(ip: std::net::IpAddr, port: u16, state: PortState) -> Banner {
+    pub fn new(ip: std::net::IpAddr, port: u16, transport: Transport, state: PortState) -> Banner {
         let now = now_unix();
         Banner {
             timestamp: iso8601(now),
             timestamp_unix: now,
             ip_str: ip.to_string(),
             port,
-            transport: "tcp".to_string(),
+            transport: transport.as_str().to_string(),
             state,
             module: None,
             product: None,
             version: None,
             os: None,
+            hostnames: Vec::new(),
+            mac: None,
             data: String::new(),
             hash: 0,
             http: None,
@@ -109,8 +135,19 @@ impl Banner {
     }
 
     pub fn set_data(&mut self, raw: &[u8]) {
-        self.data = clean_text(raw);
+        self.set_text(clean_text(raw));
+    }
+
+    pub fn set_text(&mut self, text: String) {
+        self.data = text;
         self.hash = mmh3_32(self.data.as_bytes(), 0) as i32;
+    }
+
+    pub fn add_hostname(&mut self, name: &str) {
+        let name = name.trim().trim_end_matches('.');
+        if !name.is_empty() && !self.hostnames.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+            self.hostnames.push(name.to_string());
+        }
     }
 }
 
@@ -154,6 +191,39 @@ pub fn clean_text(raw: &[u8]) -> String {
         .chars()
         .filter(|&c| c == '\r' || c == '\n' || c == '\t' || !c.is_control())
         .collect()
+}
+
+/// Mostly-printable payloads become text; binary ones a hex dump.
+pub fn text_or_hex(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let printable = raw
+        .iter()
+        .filter(|&&b| b == b'\r' || b == b'\n' || b == b'\t' || (0x20..0x7f).contains(&b))
+        .count();
+    if printable * 10 >= raw.len() * 9 {
+        clean_text(raw)
+    } else {
+        hex_dump(raw, 512)
+    }
+}
+
+/// Classic 16-bytes-per-line hex dump, capped at `max` bytes.
+pub fn hex_dump(raw: &[u8], max: usize) -> String {
+    let mut out = String::new();
+    for (i, chunk) in raw[..raw.len().min(max)].chunks(16).enumerate() {
+        let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+        let ascii: String = chunk
+            .iter()
+            .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
+            .collect();
+        out.push_str(&format!("{:04x}  {:<47}  {}\n", i * 16, hex.join(" "), ascii));
+    }
+    if raw.len() > max {
+        out.push_str(&format!("... ({} bytes total)\n", raw.len()));
+    }
+    out
 }
 
 /// MurmurHash3 x86_32 — the hash used for banner / HTML fingerprints.

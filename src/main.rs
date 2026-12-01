@@ -1,22 +1,55 @@
+/// println!/print! that exits quietly when stdout is closed (e.g. `| head`).
+macro_rules! out {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(e) = writeln!(std::io::stdout(), $($t)*) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+        }
+    }};
+}
+
+macro_rules! outp {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(e) = write!(std::io::stdout(), $($t)*) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+        }
+    }};
+}
+
 mod banner;
+mod discovery;
 mod probe;
 mod search;
+mod sys;
 mod targets;
 mod tls;
+mod udp;
 
 use banner::{Banner, PortState};
 use clap::{Args, Parser, Subcommand};
-use probe::{probe_target, ProbeConfig};
+use discovery::discover;
+use probe::{probe_tcp, ProbeConfig};
 use search::{lookup, value_to_string, Facet, Query};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::net::SocketAddr;
+use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use targets::{build_targets, expand_hosts, parse_cidr_lines, parse_cidrs, parse_ports, shuffle};
+use std::time::{Duration, Instant};
+use sys::raise_fd_limit;
+use targets::{
+    expand_hosts, parse_cidr_lines, parse_cidrs, parse_ports, single_hosts, Permutation, Proto,
+    TargetSpace, COMMON_PORTS, COMMON_UDP_PORTS,
+};
+use udp::{probe_udp, UdpConfig};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 
@@ -24,7 +57,7 @@ use tokio::task::JoinSet;
 #[command(
     name = "lab_crawler",
     version,
-    about = "Authorized lab service crawler: grab & fingerprint banners into a JSONL index, then search it"
+    about = "Authorized network crawler: discover hosts, sweep TCP+UDP ports, fingerprint services into a JSONL index, then search it"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -33,8 +66,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Crawl targets and index service banners
-    Scan(ScanArgs),
+    /// Discover live hosts, sweep TCP and UDP ports, and index service banners
+    Scan(Box<ScanArgs>),
     /// Search the banner index with filters and facets
     Search(SearchArgs),
     /// Show everything indexed about one IP
@@ -43,7 +76,7 @@ enum Cmd {
 
 #[derive(Args, Debug)]
 struct ScanArgs {
-    /// Targets: IPs and/or CIDRs, comma separated (e.g. 127.0.0.1,10.0.0.0/24,::1)
+    /// Targets: IPs and/or CIDRs, comma separated (e.g. 192.168.1.0/24,10.0.0.5,::1)
     #[arg(long, alias = "ips", default_value = "127.0.0.1")]
     targets: String,
 
@@ -63,16 +96,32 @@ struct ScanArgs {
     #[arg(long, default_value_t = 65_536)]
     max_hosts: u128,
 
-    /// Ports or ranges, comma separated; `common` expands to a curated service list
-    #[arg(long, default_value = "21,22,25,80,443,3306,6379,8080,8443,11211")]
-    ports: String,
+    /// TCP ports: list/ranges, `all` (1-65535), `common`, or `none`
+    #[arg(long, alias = "ports", default_value = "all")]
+    tcp_ports: String,
 
-    /// Maximum concurrent connections
-    #[arg(long, default_value_t = 256)]
+    /// UDP ports: list/ranges, `all` (1-65535), `common`, or `none`
+    #[arg(long, default_value = "all")]
+    udp_ports: String,
+
+    /// Quick scan: `common` TCP and UDP ports instead of all 65535 of each
+    #[arg(long)]
+    quick: bool,
+
+    /// Scan every address instead of only hosts found alive by discovery
+    #[arg(long)]
+    no_discovery: bool,
+
+    /// Per-probe wait during host discovery, in milliseconds
+    #[arg(long, default_value_t = 1000)]
+    discovery_ms: u64,
+
+    /// Maximum probes in flight (raised open-file limit permitting)
+    #[arg(long, default_value_t = 2048)]
     concurrency: usize,
 
-    /// Maximum new connections per second (0 = unlimited)
-    #[arg(long, default_value_t = 500)]
+    /// Maximum new probes per second (0 = unlimited)
+    #[arg(long, default_value_t = 3000)]
     rate: u32,
 
     /// Seed for randomized target order (default: time based)
@@ -83,8 +132,8 @@ struct ScanArgs {
     #[arg(long)]
     no_shuffle: bool,
 
-    /// Connect timeout in milliseconds
-    #[arg(long, default_value_t = 1500)]
+    /// TCP connect timeout in milliseconds
+    #[arg(long, default_value_t = 1000)]
     connect_ms: u64,
 
     /// Wait for first banner byte, in milliseconds
@@ -95,6 +144,14 @@ struct ScanArgs {
     #[arg(long, default_value_t = 6000)]
     overall_ms: u64,
 
+    /// Wait for each UDP reply, in milliseconds
+    #[arg(long, default_value_t = 1000)]
+    udp_timeout_ms: u64,
+
+    /// Extra UDP sends when the first gets no reply
+    #[arg(long, default_value_t = 1)]
+    udp_retries: u32,
+
     /// User-Agent for HTTP probes
     #[arg(long, default_value = concat!("lab_crawler/", env!("CARGO_PKG_VERSION")))]
     user_agent: String,
@@ -103,7 +160,7 @@ struct ScanArgs {
     #[arg(long)]
     sni: Option<String>,
 
-    /// Don't retry silent ports with a TLS handshake
+    /// Don't retry silent TCP ports with a TLS handshake
     #[arg(long)]
     no_tls_fallback: bool,
 
@@ -111,7 +168,7 @@ struct ScanArgs {
     #[arg(long)]
     output: Option<PathBuf>,
 
-    /// Also index closed/filtered ports (by default only open services are indexed)
+    /// Also index closed/filtered/open|filtered ports (default: only open services)
     #[arg(long)]
     record_all: bool,
 
@@ -122,6 +179,10 @@ struct ScanArgs {
     /// Print each banner as JSON instead of a summary line
     #[arg(long)]
     json: bool,
+
+    /// Seconds between progress reports on stderr (0 = off)
+    #[arg(long, default_value_t = 10)]
+    progress_secs: u64,
 }
 
 #[derive(Args, Debug)]
@@ -185,13 +246,16 @@ fn summary_line(b: &Banner) -> String {
     if let Some(cn) = b.ssl.as_ref().and_then(|s| s.cert.as_ref()).and_then(|c| c.subject_cn.as_ref()) {
         extra.push(format!("cn={cn}"));
     }
+    if !b.hostnames.is_empty() && b.ssl.is_none() {
+        extra.push(format!("names={}", b.hostnames.join(",")));
+    }
     if !b.tags.is_empty() {
         extra.push(format!("tags={}", b.tags.join(",")));
     }
-    let first = b.data.lines().next().unwrap_or("").trim();
+    let first = b.data.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     format!(
-        "{:<22} {:<9} {:<28} {} | {}",
-        format_addr(&b.ip_str, b.port),
+        "{:<28} {:<13} {:<28} {} | {}",
+        format!("{}/{}", format_addr(&b.ip_str, b.port), b.transport),
         b.module.as_deref().unwrap_or("?"),
         truncate(&what, 28),
         extra.join(" "),
@@ -211,6 +275,50 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
+fn fmt_duration(secs: u64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m{:02}s", s / 60, s % 60),
+        s => format!("{}h{:02}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// Paces probe starts at `rate`/s by deadline (`start + n / rate`), so it
+/// stays accurate above the ~1 ms timer resolution. After a stall it
+/// catches up by at most `MAX_LAG` worth of probes rather than bursting.
+struct Pacer {
+    start: tokio::time::Instant,
+    rate: f64,
+    issued: u64,
+}
+
+impl Pacer {
+    const MAX_LAG: Duration = Duration::from_millis(50);
+
+    fn new(rate: u32) -> Pacer {
+        Pacer { start: tokio::time::Instant::now(), rate: rate as f64, issued: 0 }
+    }
+
+    async fn wait(&mut self) {
+        let due = self.start + Duration::from_secs_f64(self.issued as f64 / self.rate);
+        let now = tokio::time::Instant::now();
+        // Timers fire on ~1 ms ticks: only sleep when more than a tick early.
+        // Deadlines are absolute, so the long-run rate stays exact.
+        if due > now + Duration::from_millis(1) {
+            tokio::time::sleep_until(due).await;
+        } else if now - due > Self::MAX_LAG {
+            self.start += now - due - Self::MAX_LAG;
+        }
+        self.issued += 1;
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    done: AtomicU64,
+    open: AtomicU64,
+}
+
 async fn run_scan(args: ScanArgs) -> Result<(), Box<dyn std::error::Error>> {
     if args.concurrency == 0 {
         return Err("--concurrency must be greater than 0".into());
@@ -219,29 +327,125 @@ async fn run_scan(args: ScanArgs) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(p) = &args.targets_file {
         include.extend(parse_cidr_lines(&std::fs::read_to_string(p)?)?);
     }
+    if include.is_empty() {
+        return Err("no targets given".into());
+    }
     let mut exclude = parse_cidrs(&args.exclude)?;
     if let Some(p) = &args.exclude_file {
         exclude.extend(parse_cidr_lines(&std::fs::read_to_string(p)?)?);
     }
-    let hosts = expand_hosts(&include, &exclude, args.max_hosts)?;
-    let ports = parse_ports(&args.ports)?;
-    let mut target_list: Vec<SocketAddr> = build_targets(&hosts, &ports);
-    if !args.no_shuffle {
+    let all_hosts = expand_hosts(&include, &exclude, args.max_hosts)?;
+    if let Some(v6) = all_hosts.iter().find(|h| h.is_ipv6()) {
+        let usable = std::net::UdpSocket::bind("[::]:0").and_then(|s| s.connect((*v6, 9)));
+        if let Err(e) = usable {
+            return Err(format!(
+                "IPv6 target {v6} is not reachable from this machine ({e}); remove IPv6 targets or enable IPv6"
+            )
+            .into());
+        }
+    }
+    let (tcp_spec, udp_spec) = if args.quick {
+        ("common", "common")
+    } else {
+        (args.tcp_ports.as_str(), args.udp_ports.as_str())
+    };
+    let tcp_ports = parse_ports(tcp_spec, COMMON_PORTS)?;
+    let udp_ports = parse_ports(udp_spec, COMMON_UDP_PORTS)?;
+    if tcp_ports.is_empty() && udp_ports.is_empty() {
+        return Err("no ports to scan (both --tcp-ports and --udp-ports are `none`)".into());
+    }
+
+    // Every probe holds a socket (TLS fallback briefly two), so the open-file
+    // limit caps concurrency. Raise it, then stay safely under it.
+    let mut concurrency = args.concurrency;
+    if let Some(limit) = raise_fd_limit(concurrency as u64 * 2 + 256) {
+        let usable = (limit.saturating_sub(128) / 2).max(16) as usize;
+        if concurrency > usable {
+            eprintln!(
+                "note: open-file limit is {limit}; lowering --concurrency from {concurrency} to {usable}"
+            );
+            concurrency = usable;
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                eprintln!("\nInterrupted: finishing in-flight probes and saving results (Ctrl-C again to quit now)");
+                stop.store(true, Ordering::SeqCst);
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    std::process::exit(130);
+                }
+            }
+        });
+    }
+
+    // Phase 1: host discovery. Addresses listed individually are always scanned.
+    let singles: BTreeSet<IpAddr> = single_hosts(&include).into_iter().collect();
+    let needs_discovery = !args.no_discovery && all_hosts.iter().any(|h| !singles.contains(h));
+    let mut macs: HashMap<IpAddr, String> = HashMap::new();
+    let hosts: Vec<IpAddr> = if needs_discovery {
+        eprintln!("Discovering live hosts among {} addresses...", all_hosts.len());
+        let started = Instant::now();
+        let live = discover(&all_hosts, Duration::from_millis(args.discovery_ms), concurrency).await;
+        eprintln!(
+            "Found {} live host(s) in {}:",
+            live.len(),
+            fmt_duration(started.elapsed().as_secs())
+        );
+        for (ip, info) in &live {
+            eprintln!(
+                "  {:<40} {:<18} ({})",
+                ip.to_string(),
+                info.mac.as_deref().unwrap_or("-"),
+                info.evidence
+            );
+            if let Some(mac) = &info.mac {
+                macs.insert(*ip, mac.clone());
+            }
+        }
+        let mut hosts: Vec<IpAddr> = all_hosts
+            .iter()
+            .copied()
+            .filter(|h| live.contains_key(h) || singles.contains(h))
+            .collect();
+        hosts.sort_unstable();
+        hosts
+    } else {
+        all_hosts.clone()
+    };
+    if hosts.is_empty() {
+        eprintln!("No live hosts found. Use --no-discovery to scan every address anyway.");
+        return Ok(());
+    }
+    if stop.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+
+    // Phase 2: the port sweep, over a lazily generated random permutation.
+    let space = Arc::new(TargetSpace { hosts, tcp_ports, udp_ports });
+    let total = space.len();
+    let perm = Arc::new(if args.no_shuffle {
+        Permutation::identity(total)
+    } else {
         let seed = args.seed.unwrap_or_else(|| {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0)
         });
-        shuffle(&mut target_list, seed);
-    }
+        Permutation::new(total, seed)
+    });
     eprintln!(
-        "Crawling {} services ({} hosts x {} ports), concurrency={}, rate={}/s",
-        target_list.len(),
-        hosts.len(),
-        ports.len(),
-        args.concurrency,
-        if args.rate == 0 { "unlimited".to_string() } else { args.rate.to_string() }
+        "Scanning {} host(s) x ({} TCP + {} UDP ports) = {} probes, concurrency={}, rate={}",
+        space.hosts.len(),
+        space.tcp_ports.len(),
+        space.udp_ports.len(),
+        total,
+        concurrency,
+        if args.rate == 0 { "unlimited".to_string() } else { format!("{}/s", args.rate) }
     );
 
     let mut writer = match &args.output {
@@ -249,7 +453,7 @@ async fn run_scan(args: ScanArgs) -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
-    let cfg = Arc::new(ProbeConfig {
+    let tcp_cfg = Arc::new(ProbeConfig {
         connect_timeout: Duration::from_millis(args.connect_ms),
         read_timeout: Duration::from_millis(args.read_ms),
         overall_timeout: Duration::from_millis(args.overall_ms),
@@ -257,75 +461,132 @@ async fn run_scan(args: ScanArgs) -> Result<(), Box<dyn std::error::Error>> {
         sni: args.sni.clone(),
         tls_fallback: !args.no_tls_fallback,
     });
+    let udp_cfg = Arc::new(UdpConfig {
+        timeout: Duration::from_millis(args.udp_timeout_ms),
+        retries: args.udp_retries,
+    });
 
-    let (res_tx, mut res_rx) = mpsc::channel::<Banner>(args.concurrency.saturating_mul(2).max(16));
-    let sem = Arc::new(Semaphore::new(args.concurrency));
+    let counters = Arc::new(Counters::default());
+    let (res_tx, mut res_rx) = mpsc::channel::<Banner>(concurrency.saturating_mul(2).max(16));
+    let sem = Arc::new(Semaphore::new(concurrency));
     let rate = args.rate;
 
-    // Dispatcher: paces connection starts and keeps at most `concurrency` in flight.
-    let dispatcher = tokio::spawn(async move {
-        let mut ticker = (rate > 0).then(|| {
-            let mut t = tokio::time::interval(Duration::from_secs_f64(1.0 / rate as f64));
-            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            t
-        });
-        let mut workers = JoinSet::new();
-        for addr in target_list {
-            if let Some(t) = ticker.as_mut() {
-                t.tick().await;
+    // Dispatcher: paces probe starts and keeps at most `concurrency` in flight.
+    let dispatcher = {
+        let (space, perm, stop) = (space.clone(), perm.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut pacer = (rate > 0).then(|| Pacer::new(rate));
+            let mut workers = JoinSet::new();
+            for i in 0..total {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(permit) = sem.clone().acquire_owned().await else { break };
+                if let Some(p) = pacer.as_mut() {
+                    p.wait().await;
+                }
+                let (proto, addr) = space.get(perm.get(i));
+                let tx = res_tx.clone();
+                let (tcp_cfg, udp_cfg) = (tcp_cfg.clone(), udp_cfg.clone());
+                workers.spawn(async move {
+                    let _permit = permit;
+                    let b = match proto {
+                        Proto::Tcp => probe_tcp(addr, &tcp_cfg).await,
+                        Proto::Udp => probe_udp(addr, &udp_cfg).await,
+                    };
+                    let _ = tx.send(b).await;
+                });
+                while let Some(done) = workers.try_join_next() {
+                    if let Err(e) = done {
+                        eprintln!("worker task error: {e}");
+                    }
+                }
             }
-            let Ok(permit) = sem.clone().acquire_owned().await else { break };
-            let tx = res_tx.clone();
-            let cfg = cfg.clone();
-            workers.spawn(async move {
-                let _permit = permit;
-                let _ = tx.send(probe_target(addr, &cfg).await).await;
-            });
-            while let Some(done) = workers.try_join_next() {
+            while let Some(done) = workers.join_next().await {
                 if let Err(e) = done {
                     eprintln!("worker task error: {e}");
                 }
             }
-        }
-        while let Some(done) = workers.join_next().await {
-            if let Err(e) = done {
-                eprintln!("worker task error: {e}");
+        })
+    };
+
+    let progress = (args.progress_secs > 0).then(|| {
+        let counters = counters.clone();
+        let every = Duration::from_secs(args.progress_secs);
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let mut t = tokio::time::interval(every);
+            t.tick().await;
+            loop {
+                t.tick().await;
+                let done = counters.done.load(Ordering::Relaxed);
+                let secs = started.elapsed().as_secs_f64().max(0.001);
+                let per_sec = done as f64 / secs;
+                let eta = if per_sec > 0.0 { ((total - done) as f64 / per_sec) as u64 } else { 0 };
+                eprintln!(
+                    "[progress] {:.1}% ({done}/{total}), {} open, {:.0} probes/s, ETA {}",
+                    done as f64 * 100.0 / total.max(1) as f64,
+                    counters.open.load(Ordering::Relaxed),
+                    per_sec,
+                    fmt_duration(eta)
+                );
             }
-        }
+        })
     });
 
-    let (mut open, mut closed, mut filtered) = (0usize, 0usize, 0usize);
+    let started = Instant::now();
+    let (mut open_tcp, mut open_udp, mut closed, mut filtered, mut open_filtered, mut local_err) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut first_local_err: Option<String> = None;
     let mut products: BTreeMap<String, usize> = BTreeMap::new();
-    while let Some(b) = res_rx.recv().await {
-        match b.state {
+    while let Some(mut b) = res_rx.recv().await {
+        counters.done.fetch_add(1, Ordering::Relaxed);
+        if b.mac.is_none() {
+            if let Ok(ip) = b.ip_str.parse::<IpAddr>() {
+                b.mac = macs.get(&ip).cloned();
+            }
+        }
+        if b.tags.iter().any(|t| t == "local-error") {
+            local_err += 1;
+            first_local_err.get_or_insert_with(|| b.data.clone());
+        }
+        let label = match b.state {
             PortState::Open => {
-                open += 1;
+                counters.open.fetch_add(1, Ordering::Relaxed);
+                if b.transport == "udp" { open_udp += 1 } else { open_tcp += 1 }
                 if let Some(p) = &b.product {
                     *products.entry(p.clone()).or_default() += 1;
                 }
                 if args.json {
-                    println!("{}", serde_json::to_string(&b)?);
+                    out!("{}", serde_json::to_string(&b)?);
                 } else {
-                    println!("{}", summary_line(&b));
+                    out!("{}", summary_line(&b));
                 }
+                None
             }
             PortState::Closed => {
                 closed += 1;
-                if args.verbose {
-                    println!("CLOSED   {}", format_addr(&b.ip_str, b.port));
-                }
+                Some("CLOSED")
             }
             PortState::Filtered => {
                 filtered += 1;
-                if args.verbose {
-                    println!("FILTERED {}", format_addr(&b.ip_str, b.port));
-                }
+                Some("FILTERED")
             }
+            PortState::OpenFiltered => {
+                open_filtered += 1;
+                Some("OPEN|FILTERED")
+            }
+        };
+        if let (Some(label), true) = (label, args.verbose) {
+            out!("{label:<14} {}/{}", format_addr(&b.ip_str, b.port), b.transport);
         }
         if let Some(w) = writer.as_mut() {
             if b.state == PortState::Open || args.record_all {
                 serde_json::to_writer(&mut *w, &b)?;
                 w.write_all(b"\n")?;
+                if b.state == PortState::Open {
+                    w.flush()?; // keep open findings even if the run is killed
+                }
             }
         }
     }
@@ -333,11 +594,29 @@ async fn run_scan(args: ScanArgs) -> Result<(), Box<dyn std::error::Error>> {
         w.flush()?;
     }
     dispatcher.await?;
+    if let Some(p) = progress {
+        p.abort();
+    }
 
-    eprintln!("Summary: open={open}, closed={closed}, filtered={filtered}");
+    let done = counters.done.load(Ordering::Relaxed);
+    eprintln!(
+        "\nDone: {done}/{total} probes in {}{}",
+        fmt_duration(started.elapsed().as_secs()),
+        if done < total { " (interrupted)" } else { "" }
+    );
+    eprintln!(
+        "Open: {open_tcp} TCP, {open_udp} UDP | closed={closed} filtered={filtered} open|filtered(udp)={open_filtered}"
+    );
     if !products.is_empty() {
         let list: Vec<String> = products.iter().map(|(p, c)| format!("{p} ({c})")).collect();
         eprintln!("Products: {}", list.join(", "));
+    }
+    if local_err > 0 {
+        eprintln!(
+            "warning: {local_err} probe(s) failed with local socket errors (first: {}); \
+             their results are unknown. Lower --concurrency/--rate and rescan.",
+            first_local_err.unwrap_or_default()
+        );
     }
     Ok(())
 }
@@ -368,11 +647,12 @@ fn load_index(paths: &[PathBuf]) -> Result<Vec<Value>, Box<dyn std::error::Error
 
 /// Keep only the newest open banner for each ip:port.
 fn latest_per_service(docs: Vec<Value>) -> Vec<Value> {
-    let mut latest: HashMap<(String, i64), Value> = HashMap::new();
+    let mut latest: HashMap<(String, i64, String), Value> = HashMap::new();
     for d in docs {
         let key = (
             lookup(&d, "ip_str").map(value_to_string).unwrap_or_default(),
             lookup(&d, "port").and_then(Value::as_i64).unwrap_or(0),
+            lookup(&d, "transport").map(value_to_string).unwrap_or_else(|| "tcp".into()),
         );
         let ts = |v: &Value| lookup(v, "timestamp_unix").and_then(Value::as_u64).unwrap_or(0);
         match latest.get(&key) {
@@ -392,6 +672,7 @@ fn latest_per_service(docs: Vec<Value>) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<std::net::IpAddr>().ok()),
             lookup(d, "port").and_then(Value::as_i64),
+            lookup(d, "transport").map(value_to_string),
         )
     });
     out
@@ -427,16 +708,16 @@ fn run_search(args: SearchArgs) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         if args.json {
-            println!("{d}");
+            out!("{d}");
         } else if let Some(b) = doc_to_banner(d) {
-            println!("{}", summary_line(&b));
+            out!("{}", summary_line(&b));
         }
     }
-    println!("Total results: {total}");
+    out!("Total results: {total}");
     for (f, n) in &facets {
-        println!("\nTop {} values for {}:", n, f.field);
+        out!("\nTop {} values for {}:", n, f.field);
         for (val, c) in f.top(*n) {
-            println!("  {:<40} {c}", truncate(val, 40));
+            out!("  {:<40} {c}", truncate(val, 40));
         }
     }
     Ok(())
@@ -453,48 +734,57 @@ fn run_host(args: HostArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.json {
         for d in &docs {
-            println!("{d}");
+            out!("{d}");
         }
         return Ok(());
     }
     let banners: Vec<Banner> = docs.iter().filter_map(doc_to_banner).collect();
-    let ports: Vec<String> = banners.iter().map(|b| b.port.to_string()).collect();
+    let tcp: Vec<String> = banners.iter().filter(|b| b.transport == "tcp").map(|b| b.port.to_string()).collect();
+    let udp: Vec<String> = banners.iter().filter(|b| b.transport == "udp").map(|b| b.port.to_string()).collect();
+    let macs: BTreeSet<&str> = banners.iter().filter_map(|b| b.mac.as_deref()).collect();
     let os: BTreeSet<&str> = banners.iter().filter_map(|b| b.os.as_deref()).collect();
     let names: BTreeSet<&str> = banners
         .iter()
-        .filter_map(|b| b.ssl.as_ref()?.cert.as_ref())
-        .flat_map(|c| c.subject_cn.iter().chain(c.san.iter()))
+        .flat_map(|b| b.hostnames.iter())
         .map(String::as_str)
         .collect();
     let tags: BTreeSet<&str> = banners.iter().flat_map(|b| b.tags.iter().map(String::as_str)).collect();
     let last = banners.iter().map(|b| b.timestamp.as_str()).max().unwrap_or("");
-    println!("{ip}");
-    println!("  Last update: {last}");
-    println!("  Ports:       {}", ports.join(", "));
+    out!("{ip}");
+    out!("  Last update: {last}");
+    if !macs.is_empty() {
+        out!("  MAC:         {}", macs.into_iter().collect::<Vec<_>>().join(", "));
+    }
+    if !tcp.is_empty() {
+        out!("  TCP ports:   {}", tcp.join(", "));
+    }
+    if !udp.is_empty() {
+        out!("  UDP ports:   {}", udp.join(", "));
+    }
     if !os.is_empty() {
-        println!("  OS:          {}", os.into_iter().collect::<Vec<_>>().join(", "));
+        out!("  OS:          {}", os.into_iter().collect::<Vec<_>>().join(", "));
     }
     if !names.is_empty() {
-        println!("  Hostnames:   {}", names.into_iter().collect::<Vec<_>>().join(", "));
+        out!("  Hostnames:   {}", names.into_iter().collect::<Vec<_>>().join(", "));
     }
     if !tags.is_empty() {
-        println!("  Tags:        {}", tags.into_iter().collect::<Vec<_>>().join(", "));
+        out!("  Tags:        {}", tags.into_iter().collect::<Vec<_>>().join(", "));
     }
     for b in &banners {
         let what = [b.product.as_deref(), b.version.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        println!("\n{}/{}  {}  {}", b.port, b.transport, b.module.as_deref().unwrap_or("?"), what);
+        out!("\n{}/{}  {}  {}", b.port, b.transport, b.module.as_deref().unwrap_or("?"), what);
         if let Some(s) = &b.ssl {
-            print!("  TLS: {} {}", s.version, s.cipher);
+            outp!("  TLS: {} {}", s.version, s.cipher);
             if let Some(c) = &s.cert {
-                print!(" | cert CN={} issuer={} expires={}", c.subject_cn.as_deref().unwrap_or("-"), c.issuer_cn.as_deref().unwrap_or("-"), c.not_after);
+                outp!(" | cert CN={} issuer={} expires={}", c.subject_cn.as_deref().unwrap_or("-"), c.issuer_cn.as_deref().unwrap_or("-"), c.not_after);
             }
-            println!();
+            out!();
         }
         if let Some(h) = &b.http {
-            println!("  HTTP {} title={:?} html_hash={}", h.status, h.title.as_deref().unwrap_or(""), h.html_hash);
+            out!("  HTTP {} title={:?} html_hash={}", h.status, h.title.as_deref().unwrap_or(""), h.html_hash);
         }
         for line in b.data.lines().take(12) {
-            println!("  | {}", truncate(line, 100));
+            out!("  | {}", truncate(line, 100));
         }
     }
     Ok(())
@@ -504,7 +794,7 @@ fn run_host(args: HostArgs) -> Result<(), Box<dyn std::error::Error>> {
 async fn main() {
     let cli = Cli::parse();
     let res = match cli.cmd {
-        Cmd::Scan(a) => run_scan(a).await,
+        Cmd::Scan(a) => run_scan(*a).await,
         Cmd::Search(a) => run_search(a),
         Cmd::Host(a) => run_host(a),
     };

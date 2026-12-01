@@ -311,6 +311,7 @@ name = "lab_crawler"
 version = "0.2.0"
 dependencies = [
  "clap",
+ "libc",
  "rustls",
  "serde",
  "serde_json",

@@ -3,13 +3,16 @@
 //! 2. protocol-specific follow-ups (SMTP EHLO),
 //! 3. otherwise an active probe chosen by port (TLS, Redis, memcached, HTTP),
 //! 4. a TLS retry when a silent/plain-HTTP probe suggests TLS on an odd port.
+//!
+//! UDP lives in `udp.rs`.
 
 use crate::banner::{
     fingerprint_greeting, fingerprint_mysql, fingerprint_server_header, fingerprint_ssh,
-    kv_lookup, mmh3_32, Banner, Fingerprint, HttpInfo, PortState, SslInfo,
+    hex_dump, kv_lookup, mmh3_32, Banner, Fingerprint, HttpInfo, PortState, SslInfo, Transport,
 };
+use crate::sys::{exhaustion_backoff, is_local_exhaustion, EXHAUSTION_RETRIES};
 use crate::tls;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -28,6 +31,50 @@ pub struct ProbeConfig {
     pub user_agent: String,
     pub sni: Option<String>,
     pub tls_fallback: bool,
+}
+
+pub enum Connect {
+    Ok(TcpStream),
+    /// RST received: host is up, nothing listening.
+    Closed,
+    /// No answer (dropped, timed out, or host/network unreachable).
+    Filtered,
+    /// This machine ran out of sockets/descriptors even after retrying.
+    LocalError(io::Error),
+}
+
+/// TCP connect with a timeout. Failures caused by local resource exhaustion
+/// are retried with backoff instead of being mistaken for a filtered port.
+pub async fn tcp_connect(addr: SocketAddr, connect_timeout: std::time::Duration) -> Connect {
+    let mut attempt = 0;
+    loop {
+        match timeout(connect_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => {
+                // Scanning our own machine, the kernel can connect a socket to
+                // itself (source port == destination port): nothing listens.
+                if s.local_addr().ok() == s.peer_addr().ok() {
+                    return Connect::Closed;
+                }
+                return Connect::Ok(s);
+            }
+            Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => return Connect::Closed,
+            Ok(Err(e)) if is_local_exhaustion(&e) => {
+                if attempt >= EXHAUSTION_RETRIES {
+                    return Connect::LocalError(e);
+                }
+                tokio::time::sleep(exhaustion_backoff(attempt)).await;
+                attempt += 1;
+            }
+            Ok(Err(_)) | Err(_) => return Connect::Filtered,
+        }
+    }
+}
+
+async fn reconnect(addr: SocketAddr, cfg: &ProbeConfig) -> Option<TcpStream> {
+    match tcp_connect(addr, cfg.connect_timeout).await {
+        Connect::Ok(s) => Some(s),
+        _ => None,
+    }
 }
 
 /// Ports where the service normally speaks TLS immediately.
@@ -192,6 +239,11 @@ fn apply_http(b: &mut Banner, raw: &[u8], module: &str) -> bool {
 
 fn apply_ssl(b: &mut Banner, ssl: SslInfo) {
     if let Some(c) = &ssl.cert {
+        for name in c.subject_cn.iter().chain(c.san.iter()) {
+            if name.parse::<std::net::IpAddr>().is_err() {
+                b.add_hostname(name);
+            }
+        }
         if c.self_signed {
             b.tags.push("self-signed".into());
         }
@@ -236,6 +288,19 @@ async fn handle_greeting(stream: &mut TcpStream, b: &mut Banner, raw: Vec<u8>, c
         return;
     }
     if text.starts_with("HTTP/") && apply_http(b, &raw, "http") {
+        return;
+    }
+    // Redis answers non-local clients in protected mode / with auth errors
+    // before any command is sent.
+    if text.starts_with('-') && (text.contains("Redis") || b.port == 6379) {
+        b.module = Some("redis".into());
+        b.product = Some("Redis".into());
+        b.set_data(&raw);
+        if text.starts_with("-DENIED") {
+            b.tags.push("protected-mode".into());
+        } else if text.starts_with("-NOAUTH") {
+            b.tags.push("auth-required".into());
+        }
         return;
     }
     let lower = text.to_ascii_lowercase();
@@ -288,7 +353,8 @@ async fn probe_redis(stream: &mut TcpStream, b: &mut Banner, cfg: &ProbeConfig) 
     };
     b.set_data(body);
     b.version = kv_lookup(&text, "redis_version").map(str::to_string);
-    if let Some(os) = kv_lookup(&text, "os") {
+    // INFO reports e.g. "Linux 6.8.0-45-generic x86_64": keep the OS name.
+    if let Some(os) = kv_lookup(&text, "os").and_then(|o| o.split_whitespace().next()) {
         b.os = Some(os.to_string());
     }
     if text.starts_with("-NOAUTH") || text.starts_with("-DENIED") {
@@ -311,6 +377,51 @@ async fn probe_memcached(stream: &mut TcpStream, b: &mut Banner, cfg: &ProbeConf
         return true;
     }
     false
+}
+
+/// RDP: X.224 Connection Request with an RDP negotiation request (TLS|CredSSP).
+const RDP_NEG_REQUEST: &[u8] = &[
+    0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00,
+    0x03, 0x00, 0x00, 0x00,
+];
+
+/// Describe an RDP X.224 Connection Confirm, if `raw` is one.
+pub fn parse_rdp(raw: &[u8]) -> Option<String> {
+    // TPKT v3, then X.224 CC TPDU (0xd0).
+    if raw.len() < 11 || raw[0] != 0x03 || raw[1] != 0x00 || raw[5] & 0xf0 != 0xd0 {
+        return None;
+    }
+    let neg = raw.get(11..19);
+    let desc = match neg {
+        Some(n) if n[0] == 0x02 => {
+            let proto = u32::from_le_bytes([n[4], n[5], n[6], n[7]]);
+            let name = match proto {
+                0 => "standard RDP security",
+                1 => "TLS",
+                2 => "CredSSP (NLA)",
+                8 => "CredSSP with early user auth",
+                _ => "unknown",
+            };
+            format!("Remote Desktop Protocol\nSelected security: {name} (0x{proto:x})")
+        }
+        Some(n) if n[0] == 0x03 => {
+            let code = u32::from_le_bytes([n[4], n[5], n[6], n[7]]);
+            format!("Remote Desktop Protocol\nNegotiation failure code: 0x{code:x}")
+        }
+        _ => "Remote Desktop Protocol (legacy, no negotiation)".to_string(),
+    };
+    Some(desc)
+}
+
+async fn probe_rdp(stream: &mut TcpStream, b: &mut Banner, cfg: &ProbeConfig) -> bool {
+    if stream.write_all(RDP_NEG_REQUEST).await.is_err() {
+        return false;
+    }
+    let raw = read_until_idle(stream, cfg.read_timeout, MAX_BANNER_BYTES).await;
+    let Some(desc) = parse_rdp(&raw) else { return false };
+    b.module = Some("rdp".into());
+    b.set_text(format!("{desc}\n{}", hex_dump(&raw, 64)));
+    true
 }
 
 /// TLS handshake on `tcp`, then a greeting read or HTTP request inside it.
@@ -346,9 +457,9 @@ async fn grab(stream: TcpStream, addr: SocketAddr, b: &mut Banner, cfg: &ProbeCo
             return;
         }
         // Handshake failed; reconnect and fall through to the plain probes.
-        match timeout(cfg.connect_timeout, TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => s,
-            _ => return,
+        match reconnect(addr, cfg).await {
+            Some(s) => s,
+            None => return,
         }
     } else {
         stream
@@ -367,10 +478,18 @@ async fn grab(stream: TcpStream, addr: SocketAddr, b: &mut Banner, cfg: &ProbeCo
     let handled = match port {
         6379 => probe_redis(&mut stream, b, cfg).await,
         11211 => probe_memcached(&mut stream, b, cfg).await,
+        3389 => probe_rdp(&mut stream, b, cfg).await,
         _ => false,
     };
     if handled {
         return;
+    }
+    if matches!(port, 6379 | 11211 | 3389) {
+        // That probe consumed the connection; HTTP needs a fresh one.
+        match reconnect(addr, cfg).await {
+            Some(s) => stream = s,
+            None => return,
+        }
     }
 
     let raw = http_exchange(&mut stream, addr, cfg).await;
@@ -385,22 +504,26 @@ async fn grab(stream: TcpStream, addr: SocketAddr, b: &mut Banner, cfg: &ProbeCo
 
     // Silent, or the server told us it wanted TLS: try a TLS handshake.
     if cfg.tls_fallback && !is_tls_port(port) {
-        if let Ok(Ok(s)) = timeout(cfg.connect_timeout, TcpStream::connect(addr)).await {
+        if let Some(s) = reconnect(addr, cfg).await {
             probe_tls(s, addr, b, cfg).await;
         }
     }
 }
 
-pub async fn probe_target(addr: SocketAddr, cfg: &ProbeConfig) -> Banner {
-    let connect = timeout(cfg.connect_timeout, TcpStream::connect(addr)).await;
-    let stream = match connect {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {
-            return Banner::new(addr.ip(), addr.port(), PortState::Closed)
+pub async fn probe_tcp(addr: SocketAddr, cfg: &ProbeConfig) -> Banner {
+    let new = |state| Banner::new(addr.ip(), addr.port(), Transport::Tcp, state);
+    let stream = match tcp_connect(addr, cfg.connect_timeout).await {
+        Connect::Ok(s) => s,
+        Connect::Closed => return new(PortState::Closed),
+        Connect::Filtered => return new(PortState::Filtered),
+        Connect::LocalError(e) => {
+            let mut b = new(PortState::Filtered);
+            b.tags.push("local-error".into());
+            b.set_text(format!("local socket error: {e}"));
+            return b;
         }
-        Ok(Err(_)) | Err(_) => return Banner::new(addr.ip(), addr.port(), PortState::Filtered),
     };
-    let mut b = Banner::new(addr.ip(), addr.port(), PortState::Open);
+    let mut b = new(PortState::Open);
     // The port is open; if grabbing runs past the budget keep what we have.
     if timeout(cfg.overall_timeout, grab(stream, addr, &mut b, cfg)).await.is_err() {
         b.tags.push("timeout".into());
@@ -429,6 +552,16 @@ mod tests {
         let (_, info) = parse_http(raw).unwrap();
         assert_eq!(info.title.as_deref(), Some("abc"));
         assert_eq!(info.html_length, 18);
+    }
+
+    #[test]
+    fn rdp_parse() {
+        let nla = [
+            0x03, 0x00, 0x00, 0x13, 0x0e, 0xd0, 0x00, 0x00, 0x12, 0x34, 0x00, 0x02, 0x1f, 0x08,
+            0x00, 0x02, 0x00, 0x00, 0x00,
+        ];
+        assert!(parse_rdp(&nla).unwrap().contains("CredSSP (NLA)"));
+        assert!(parse_rdp(b"HTTP/1.1 200 OK").is_none());
     }
 
     #[test]
